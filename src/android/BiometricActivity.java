@@ -14,6 +14,8 @@ import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import javax.crypto.Cipher;
 
@@ -24,6 +26,7 @@ public class BiometricActivity extends AppCompatActivity {
     private CryptographyManager mCryptographyManager;
     private static final String SECRET_KEY = "__aio_secret_key";
     private BiometricPrompt mBiometricPrompt;
+    private ExecutorService mKeyStoreExecutor;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -42,12 +45,26 @@ public class BiometricActivity extends AppCompatActivity {
         final Handler handler = new Handler(Looper.getMainLooper());
         Executor executor = handler::post;
         mBiometricPrompt = new BiometricPrompt(this, executor, mAuthenticationCallback);
-        try {
-            authenticate();
-        } catch (CryptoException e) {
-            finishWithError(e);
-        } catch (Exception e) {
-            finishWithError(PluginError.BIOMETRIC_UNKNOWN_ERROR, e.getMessage());
+        // Cipher.init() triggers a synchronous Binder IPC to the Keystore service.
+        // Running it on the main thread can cause an ANR if the service is slow.
+        mKeyStoreExecutor = Executors.newSingleThreadExecutor();
+        mKeyStoreExecutor.execute(() -> {
+            try {
+                authenticate();
+            } catch (CryptoException e) {
+                runOnUiThread(() -> finishWithError(e));
+            } catch (Exception e) {
+                runOnUiThread(() -> finishWithError(PluginError.BIOMETRIC_UNKNOWN_ERROR, e.getMessage()));
+            }
+        });
+        mKeyStoreExecutor.shutdown();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (mKeyStoreExecutor != null) {
+            mKeyStoreExecutor.shutdownNow();
         }
     }
 
@@ -72,18 +89,20 @@ public class BiometricActivity extends AppCompatActivity {
         }
         Cipher cipher = mCryptographyManager
                 .getInitializedCipherForEncryption(SECRET_KEY, invalidateOnEnrollment, this);
-        mBiometricPrompt.authenticate(createPromptInfo(), new BiometricPrompt.CryptoObject(cipher));
+        BiometricPrompt.CryptoObject cryptoObject = new BiometricPrompt.CryptoObject(cipher);
+        runOnUiThread(() -> mBiometricPrompt.authenticate(createPromptInfo(), cryptoObject));
     }
 
     private void justAuthenticate() {
-        mBiometricPrompt.authenticate(createPromptInfo());
+        runOnUiThread(() -> mBiometricPrompt.authenticate(createPromptInfo()));
     }
 
     private void authenticateToDecrypt() throws CryptoException {
         byte[] initializationVector = EncryptedData.loadInitializationVector(this);
         Cipher cipher = mCryptographyManager
                 .getInitializedCipherForDecryption(SECRET_KEY, initializationVector, this);
-        mBiometricPrompt.authenticate(createPromptInfo(), new BiometricPrompt.CryptoObject(cipher));
+        BiometricPrompt.CryptoObject cryptoObject = new BiometricPrompt.CryptoObject(cipher);
+        runOnUiThread(() -> mBiometricPrompt.authenticate(createPromptInfo(), cryptoObject));
     }
 
     private BiometricPrompt.PromptInfo createPromptInfo() {
